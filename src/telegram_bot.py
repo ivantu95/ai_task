@@ -13,6 +13,7 @@
 """
 import html
 import os
+import re
 import tempfile
 from collections import defaultdict
 from datetime import date, datetime, time as dtime, timedelta
@@ -760,6 +761,38 @@ def _mark_in_progress_smart(
     )
 
 
+def _extract_stems(text: str) -> set[str]:
+    """Извлекает грубые основы слов для оценки смыслового пересечения текста."""
+    stop_words = {
+        "нужно", "надо", "чтобы", "если", "для", "или", "как", "при", "что",
+        "это", "быть", "того", "чтоб", "также", "еще", "уже", "все", "всё",
+    }
+    stems = set()
+    for w in re.findall(r"[а-яёa-z0-9]+", text.lower()):
+        if len(w) <= 2 or w in stop_words:
+            continue
+        stems.add(w[:4] if len(w) >= 5 else w[:3])
+    return stems
+
+
+def _is_note_redundant_with_tasks(title: str, summary: str, tasks: list[dict]) -> bool:
+    """Проверяет, не дублирует ли конспект заметки уже созданные из этого сообщения задачи."""
+    if not tasks:
+        return False
+    note_stems = _extract_stems(f"{title} {summary}")
+    if not note_stems:
+        return True
+    all_task_stems: set[str] = set()
+    for t in tasks:
+        t_stems = _extract_stems(t.get("text", ""))
+        all_task_stems |= t_stems
+        if t_stems and len(t_stems & note_stems) / len(t_stems) >= 0.6 and len(t_stems & note_stems) / len(note_stems) >= 0.45:
+            return True
+    if all_task_stems and len(all_task_stems & note_stems) / len(note_stems) >= 0.55:
+        return True
+    return False
+
+
 async def _process_smart_voice_note(chat_id: int, text: str, duration: int, job_queue) -> str:
     """Обрабатывает длинный монолог/поток сознания (AudioPen style):
     структурирует мысли, выделяет задачи с дедлайнами и сохраняет их в базу данных."""
@@ -769,6 +802,7 @@ async def _process_smart_voice_note(chat_id: int, text: str, duration: int, job_
     summary = smart.get("summary") or text
     key_points = smart.get("key_points") or []
     category = smart.get("category") or "general"
+    save_separate_note = bool(smart.get("save_separate_note", False))
     action_items = smart.get("action_items") or []
 
     created_tasks = []
@@ -782,6 +816,19 @@ async def _process_smart_voice_note(chat_id: int, text: str, duration: int, job_
         item_cat = item.get("category") or category
         if item_cat not in RU_CATEGORIES and item_cat != "general":
             item_cat = category
+
+        # Защита от случайного дубля одной и той же задачи внутри action_items
+        new_stems = _extract_stems(task_text)
+        is_dup = False
+        for existing in created_tasks:
+            if existing.get("due_time") == due_time:
+                ex_stems = _extract_stems(existing["text"])
+                union = new_stems | ex_stems
+                if union and len(new_stems & ex_stems) / len(union) >= 0.75:
+                    is_dup = True
+                    break
+        if is_dup:
+            continue
 
         task_id = add_task(
             chat_id=chat_id,
@@ -805,7 +852,8 @@ async def _process_smart_voice_note(chat_id: int, text: str, duration: int, job_
         })
 
     saved_note_id = None
-    # Если задач не было, сохраняем саму мысль/заметку
+    # Если задач не было — обязательно сохраняем саму мысль как заметку.
+    # Если задачи уже созданы — сохраняем заметку только при наличии отдельного недублирующего контекста.
     if not created_tasks:
         note_text = f"📝 {title}: {summary}"
         saved_note_id = add_task(
@@ -816,8 +864,7 @@ async def _process_smart_voice_note(chat_id: int, text: str, duration: int, job_
             snooze_count=0,
             category=category,
         )
-    elif len(key_points) >= 2 or len(summary) > 120:
-        # Если есть отдельный ценный контекст/мысли помимо задач, сохраняем конспект как заметку
+    elif save_separate_note and not _is_note_redundant_with_tasks(title, summary, created_tasks):
         note_text = f"📝 {title}: {summary}"
         saved_note_id = add_task(
             chat_id=chat_id,
@@ -864,7 +911,6 @@ async def _process_smart_voice_note(chat_id: int, text: str, duration: int, job_
         blocks.append("<i>Сохранено в список заметок</i>")
 
     blocks.append("<i>Список дел: /list | Календарь: /calendar | Покупки: /shopping</i>")
-    return "\n\n".join(blocks)
     return "\n\n".join(blocks)
 
 
