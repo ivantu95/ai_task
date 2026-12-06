@@ -2,9 +2,12 @@
 Database layer. Uses plain sqlite3 (no ORM) since this is a small personal
 app - a single file database is enough, no separate DB server needed.
 """
+import re
 import sqlite3
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from pathlib import Path
+
+WEEKDAY_CODES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 DB_PATH = Path(__file__).parent.parent / "tasks.db"
 
@@ -46,6 +49,19 @@ def init_db():
             created_at TEXT NOT NULL
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS recurring_overrides (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id INTEGER NOT NULL,
+            chat_id INTEGER NOT NULL,
+            orig_date TEXT NOT NULL,
+            new_due_time TEXT,
+            status TEXT NOT NULL DEFAULT 'active',
+            pre_msg_id INTEGER,
+            created_at TEXT NOT NULL,
+            UNIQUE(task_id, orig_date)
+        )
+    """)
 
     # Migrations for columns added after the table was first created.
     existing_columns = [row[1] for row in conn.execute("PRAGMA table_info(tasks)")]
@@ -67,6 +83,12 @@ def init_db():
         conn.execute("ALTER TABLE tasks ADD COLUMN category TEXT NOT NULL DEFAULT 'general'")
     if "end_time" not in existing_columns:
         conn.execute("ALTER TABLE tasks ADD COLUMN end_time TEXT")
+    if "remind_before_minutes" not in existing_columns:
+        conn.execute("ALTER TABLE tasks ADD COLUMN remind_before_minutes INTEGER NOT NULL DEFAULT 0")
+    if "last_pre_msg_id" not in existing_columns:
+        conn.execute("ALTER TABLE tasks ADD COLUMN last_pre_msg_id INTEGER")
+    if "last_pre_date" not in existing_columns:
+        conn.execute("ALTER TABLE tasks ADD COLUMN last_pre_date TEXT")
 
     conn.commit()
     conn.close()
@@ -222,13 +244,27 @@ def mark_in_progress(chat_id: int, task_id: int) -> bool:
     return updated
 
 
-def add_recurring_task(chat_id: int, text: str, recurring_time: str, exclude_days: list[str]) -> int:
-    """exclude_days is a list like ['sun'] - days to SKIP the reminder."""
+def add_recurring_task(
+    chat_id: int,
+    text: str,
+    recurring_time: str,
+    exclude_days: list[str],
+    category: str = "general",
+    remind_before_minutes: int = 0,
+) -> int:
+    """Создает регулярную (ежедневную или еженедельную) задачу.
+    exclude_days — список дней недели (mon..sun), которые нужно ПРОПУСКАТЬ."""
     conn = sqlite3.connect(DB_PATH)
     cur = conn.execute(
-        """INSERT INTO tasks (chat_id, text, status, created_at, is_recurring, recurring_time, exclude_days)
-           VALUES (?, ?, 'pending', ?, 1, ?, ?)""",
-        (chat_id, text, datetime.now().isoformat(), recurring_time, ",".join(exclude_days)),
+        """INSERT INTO tasks (
+               chat_id, text, status, created_at, is_recurring,
+               recurring_time, exclude_days, category, remind_before_minutes
+           )
+           VALUES (?, ?, 'pending', ?, 1, ?, ?, ?, ?)""",
+        (
+            chat_id, text, datetime.now().isoformat(),
+            recurring_time, ",".join(exclude_days), category, remind_before_minutes,
+        ),
     )
     conn.commit()
     task_id = cur.lastrowid
@@ -237,10 +273,137 @@ def add_recurring_task(chat_id: int, text: str, recurring_time: str, exclude_day
 
 
 def list_recurring_tasks(chat_id: int) -> list[dict]:
+    """Возвращает все регулярные задачи пользователя."""
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     rows = conn.execute(
-        "SELECT id, text, recurring_time, exclude_days FROM tasks WHERE chat_id = ? AND is_recurring = 1 ORDER BY id",
+        """SELECT id, text, recurring_time, exclude_days, category,
+                  remind_before_minutes, last_pre_msg_id, last_pre_date
+           FROM tasks
+           WHERE chat_id = ? AND is_recurring = 1
+           ORDER BY recurring_time ASC, id ASC""",
+        (chat_id,),
+    ).fetchall()
+    conn.close()
+    return [dict(row) for row in rows]
+
+
+def update_recurring_schedule(
+    chat_id: int,
+    task_id: int,
+    recurring_time: str | None = None,
+    exclude_days: list[str] | None = None,
+    remind_before_minutes: int | None = None,
+) -> bool:
+    """Постоянно (навсегда) обновляет время, дни недели или преднапоминание регулярной задачи."""
+    fields = []
+    params: list = []
+    if recurring_time is not None:
+        fields.append("recurring_time = ?")
+        params.append(recurring_time)
+    if exclude_days is not None:
+        fields.append("exclude_days = ?")
+        params.append(",".join(exclude_days))
+    if remind_before_minutes is not None:
+        fields.append("remind_before_minutes = ?")
+        params.append(remind_before_minutes)
+    if not fields:
+        return False
+
+    params.extend([task_id, chat_id])
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.execute(
+        f"UPDATE tasks SET {', '.join(fields)} WHERE id = ? AND chat_id = ? AND is_recurring = 1",
+        params,
+    )
+    conn.commit()
+    updated = cur.rowcount > 0
+    conn.close()
+    return updated
+
+
+def set_recurring_pre_msg(chat_id: int, task_id: int, msg_id: int | None, msg_date: str | None):
+    """Сохраняет или очищает ID сообщения-преднапоминания для последующего удаления."""
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        "UPDATE tasks SET last_pre_msg_id = ?, last_pre_date = ? WHERE id = ? AND chat_id = ?",
+        (msg_id, msg_date, task_id, chat_id),
+    )
+    conn.commit()
+    conn.close()
+
+
+def upsert_recurring_override(
+    chat_id: int,
+    task_id: int,
+    orig_date: str,
+    new_due_time: str | None,
+    status: str = "active",
+) -> int:
+    """Создает или обновляет разовый перенос (или пропуск) регулярного события для конкретной даты orig_date."""
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        """INSERT INTO recurring_overrides (task_id, chat_id, orig_date, new_due_time, status, pre_msg_id, created_at)
+           VALUES (?, ?, ?, ?, ?, NULL, ?)
+           ON CONFLICT(task_id, orig_date) DO UPDATE SET
+               new_due_time = excluded.new_due_time,
+               status = excluded.status,
+               pre_msg_id = NULL,
+               created_at = excluded.created_at""",
+        (task_id, chat_id, orig_date, new_due_time, status, datetime.now().isoformat()),
+    )
+    conn.commit()
+    row = conn.execute(
+        "SELECT id FROM recurring_overrides WHERE task_id = ? AND orig_date = ?",
+        (task_id, orig_date),
+    ).fetchone()
+    conn.close()
+    return row[0] if row else 0
+
+
+def get_recurring_override(chat_id: int, task_id: int, orig_date: str) -> dict | None:
+    """Возвращает разовое переопределение для регулярной задачи на orig_date, если оно есть."""
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    row = conn.execute(
+        "SELECT * FROM recurring_overrides WHERE chat_id = ? AND task_id = ? AND orig_date = ?",
+        (chat_id, task_id, orig_date),
+    ).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def set_override_pre_msg(override_id: int, msg_id: int | None):
+    """Сохраняет или очищает ID преднапоминания для разового переноса."""
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        "UPDATE recurring_overrides SET pre_msg_id = ? WHERE id = ?",
+        (msg_id, override_id),
+    )
+    conn.commit()
+    conn.close()
+
+
+def update_override_status(chat_id: int, task_id: int, orig_date: str, status: str):
+    """Обновляет статус разового переопределения ('active', 'done', 'fired', 'cancelled')."""
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        "UPDATE recurring_overrides SET status = ? WHERE chat_id = ? AND task_id = ? AND orig_date = ?",
+        (status, chat_id, task_id, orig_date),
+    )
+    conn.commit()
+    conn.close()
+
+
+def list_active_recurring_overrides(chat_id: int) -> list[dict]:
+    """Возвращает активные разовые переносы, которые еще не сработали."""
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute(
+        """SELECT o.*, t.text, t.category, t.remind_before_minutes
+           FROM recurring_overrides o
+           JOIN tasks t ON t.id = o.task_id
+           WHERE o.chat_id = ? AND o.status = 'active' AND o.new_due_time IS NOT NULL""",
         (chat_id,),
     ).fetchall()
     conn.close()
@@ -251,6 +414,8 @@ def delete_task(chat_id: int, task_id: int) -> bool:
     """Hard delete - used both to auto-clean a one-time reminder after it
     fires, and to stop a recurring reminder permanently."""
     conn = sqlite3.connect(DB_PATH)
+    conn.execute("DELETE FROM recurring_overrides WHERE task_id = ? AND chat_id = ?", (task_id, chat_id))
+    conn.execute("DELETE FROM recurring_logs WHERE task_id = ? AND chat_id = ?", (task_id, chat_id))
     cur = conn.execute("DELETE FROM tasks WHERE id = ? AND chat_id = ?", (task_id, chat_id))
     conn.commit()
     deleted = cur.rowcount > 0
@@ -323,20 +488,20 @@ def log_recurring_fired(chat_id: int, task_id: int):
     conn.close()
 
 
-def mark_recurring_done(chat_id: int, task_id: int):
-    """Marks today's occurrence of a recurring task as completed."""
+def mark_recurring_done(chat_id: int, task_id: int, log_date: str | None = None):
+    """Marks a recurring task occurrence (defaults to today) as completed."""
     conn = sqlite3.connect(DB_PATH)
-    today = date.today().isoformat()
+    target_date = log_date or date.today().isoformat()
     cur = conn.execute(
         "UPDATE recurring_logs SET completed = 1 WHERE task_id = ? AND chat_id = ? AND log_date = ? AND completed = 0",
-        (task_id, chat_id, today),
+        (task_id, chat_id, target_date),
     )
     if cur.rowcount == 0:
-        # No log row yet for today (e.g. user marked it done before the
+        # No log row yet for target_date (e.g. user marked it done before the
         # scheduled reminder fired) - just insert a completed row directly.
         conn.execute(
             "INSERT INTO recurring_logs (task_id, chat_id, log_date, completed, created_at) VALUES (?, ?, ?, 1, ?)",
-            (task_id, chat_id, today, datetime.now().isoformat()),
+            (task_id, chat_id, target_date, datetime.now().isoformat()),
         )
     conn.commit()
     conn.close()
@@ -423,8 +588,94 @@ def get_tasks_for_date(chat_id: int, date_str: str) -> list[dict]:
     return [dict(row) for row in rows]
 
 
+def get_recurring_events_for_date(chat_id: int, date_str: str) -> list[dict]:
+    """Возвращает регулярные события, приходящиеся на date_str (с учетом разовых переносов и пропусков)."""
+    try:
+        target_dt = date.fromisoformat(date_str)
+    except ValueError:
+        return []
+
+    wd_code = WEEKDAY_CODES[target_dt.weekday()]
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+
+    recurring_rows = conn.execute(
+        """SELECT id, text, recurring_time, exclude_days, category, remind_before_minutes
+           FROM tasks WHERE chat_id = ? AND is_recurring = 1""",
+        (chat_id,),
+    ).fetchall()
+
+    overrides_from_date = {
+        row["task_id"]: dict(row)
+        for row in conn.execute(
+            "SELECT * FROM recurring_overrides WHERE chat_id = ? AND orig_date = ?",
+            (chat_id, date_str),
+        ).fetchall()
+    }
+
+    overrides_to_date = conn.execute(
+        """SELECT o.*, t.text, t.category, t.remind_before_minutes
+           FROM recurring_overrides o
+           JOIN tasks t ON t.id = o.task_id
+           WHERE o.chat_id = ? AND o.new_due_time LIKE ? AND o.status != 'cancelled'""",
+        (chat_id, f"{date_str}%"),
+    ).fetchall()
+
+    done_ids = {
+        row[0]
+        for row in conn.execute(
+            "SELECT task_id FROM recurring_logs WHERE chat_id = ? AND log_date = ? AND completed = 1",
+            (chat_id, date_str),
+        ).fetchall()
+    }
+    conn.close()
+
+    events = []
+    # 1. Обычные регулярные слоты на date_str (если не переопределены/не отменены на эту дату)
+    for row in recurring_rows:
+        t = dict(row)
+        if t["id"] in overrides_from_date:
+            continue
+        excluded = {d.strip() for d in (t.get("exclude_days") or "").split(",") if d.strip()}
+        if wd_code in excluded:
+            continue
+        events.append({
+            "id": t["id"],
+            "text": t["text"],
+            "due_time": f"{date_str} {t['recurring_time']}",
+            "end_time": None,
+            "priority": "normal",
+            "status": "done" if t["id"] in done_ids else "pending",
+            "category": t.get("category") or "general",
+            "is_recurring": 1,
+            "is_override": False,
+            "orig_date": date_str,
+            "remind_before_minutes": t.get("remind_before_minutes") or 0,
+        })
+
+    # 2. Разовые переносы НА date_str
+    for row in overrides_to_date:
+        ov = dict(row)
+        events.append({
+            "id": ov["task_id"],
+            "text": ov["text"],
+            "due_time": ov["new_due_time"],
+            "end_time": None,
+            "priority": "normal",
+            "status": "done" if (ov["status"] == "done" or ov["task_id"] in done_ids) else "pending",
+            "category": ov.get("category") or "general",
+            "is_recurring": 1,
+            "is_override": True,
+            "orig_date": ov["orig_date"],
+            "remind_before_minutes": ov.get("remind_before_minutes") or 0,
+        })
+
+    events.sort(key=lambda e: e["due_time"])
+    return events
+
+
 def get_task_dates_in_range(chat_id: int, start_date: str, end_date: str) -> set[str]:
-    """Возвращает даты (YYYY-MM-DD), на которые запланированы задачи в диапазоне [start_date, end_date]."""
+    """Возвращает даты (YYYY-MM-DD), на которые запланированы задачи (включая регулярные) в диапазоне [start_date, end_date]."""
     conn = sqlite3.connect(DB_PATH)
     rows = conn.execute(
         """SELECT DISTINCT substr(due_time, 1, 10) FROM tasks
@@ -432,16 +683,52 @@ def get_task_dates_in_range(chat_id: int, start_date: str, end_date: str) -> set
            AND due_time IS NOT NULL AND substr(due_time, 1, 10) BETWEEN ? AND ?""",
         (chat_id, start_date, end_date),
     ).fetchall()
+    dates = {row[0] for row in rows if row[0]}
+
+    # Учитываем регулярные задачи и их разовые переносы в диапазоне
+    rec_rows = conn.execute(
+        "SELECT id, exclude_days FROM tasks WHERE chat_id = ? AND is_recurring = 1",
+        (chat_id,),
+    ).fetchall()
+    ov_rows = conn.execute(
+        """SELECT task_id, orig_date, new_due_time, status FROM recurring_overrides
+           WHERE chat_id = ?""",
+        (chat_id,),
+    ).fetchall()
     conn.close()
-    return {row[0] for row in rows if row[0]}
+
+    ov_by_orig = {(r[0], r[1]): (r[2], r[3]) for r in ov_rows}
+    for r in ov_rows:
+        if r[2] and r[3] != "cancelled":
+            d_part = r[2][:10]
+            if start_date <= d_part <= end_date:
+                dates.add(d_part)
+
+    if rec_rows:
+        try:
+            cur_d = date.fromisoformat(start_date)
+            end_d = date.fromisoformat(end_date)
+            while cur_d <= end_d:
+                d_str = cur_d.isoformat()
+                wd_code = WEEKDAY_CODES[cur_d.weekday()]
+                for tid, excl_str in rec_rows:
+                    if (tid, d_str) in ov_by_orig:
+                        continue
+                    excluded = {x.strip() for x in (excl_str or "").split(",") if x.strip()}
+                    if wd_code not in excluded:
+                        dates.add(d_str)
+                        break
+                cur_d += timedelta(days=1)
+        except ValueError:
+            pass
+
+    return dates
 
 
 def check_time_conflict(
     chat_id: int, start_time_str: str, end_time_str: str | None = None, exclude_id: int | None = None
 ) -> list[dict]:
-    """Проверяет, пересекается ли интервал задачи с уже существующими запланированными задачами."""
-    from datetime import datetime, timedelta
-
+    """Проверяет, пересекается ли интервал задачи с уже существующими задачами и регулярными событиями."""
     if not start_time_str or " " not in start_time_str:
         return []
 
@@ -469,9 +756,13 @@ def check_time_conflict(
     ).fetchall()
     conn.close()
 
+    candidates = [dict(r) for r in rows] + [
+        e for e in get_recurring_events_for_date(chat_id, date_str)
+        if e.get("status") != "done"
+    ]
+
     conflicts = []
-    for row in rows:
-        t = dict(row)
+    for t in candidates:
         if exclude_id and t["id"] == exclude_id:
             continue
         try:
@@ -490,38 +781,53 @@ def check_time_conflict(
     return conflicts
 
 
-def find_task_by_text(chat_id: int, query: str) -> dict | None:
-    """Умный нечеткий поиск активной задачи по фрагменту текста или ключевым словам."""
-    if not query:
-        return None
-    tasks = list_pending_tasks(chat_id)
-    if not tasks:
+def _match_task_in_list(tasks: list[dict], query: str) -> dict | None:
+    """Общий нечеткий поиск задачи/события в списке по подстроке или основам слов."""
+    if not query or not tasks:
         return None
 
     clean_query = query.lower().strip()
-    # 1. Прямое точное или частичное совпадение
     for t in tasks:
         t_text = t["text"].lower()
         if clean_query in t_text or t_text in clean_query:
             return t
 
-    # 2. Поиск по ключевым словам (без стоп-слов)
     stop_words = {
         "я", "мы", "сделал", "сделано", "выполнил", "выполнено", "закрыл", "закрыть",
         "купил", "купила", "купили", "завершил", "завершено", "было", "задачу", "дело",
-        "отметь", "отметить", "готово", "пожалуйста",
+        "отметь", "отметить", "готово", "пожалуйста", "событие", "перенеси", "на",
+        "сегодня", "завтра", "навсегда", "разово", "единоразово",
     }
-    query_words = set(clean_query.split()) - stop_words
-    if not query_words:
+
+    def _stems(s: str) -> set[str]:
+        res = set()
+        for w in re.findall(r"[а-яёa-z0-9]+", s.lower()):
+            if len(w) <= 2 or w in stop_words:
+                continue
+            res.add(w[:4] if len(w) >= 5 else w[:3])
+        return res
+
+    q_stems = _stems(clean_query)
+    if not q_stems:
         return None
 
     best_match = None
     best_score = 0
     for t in tasks:
-        t_words = set(t["text"].lower().split())
-        overlap = len(query_words & t_words)
+        t_stems = _stems(t["text"])
+        overlap = len(q_stems & t_stems)
         if overlap > best_score:
             best_score = overlap
             best_match = t
 
     return best_match if best_score > 0 else None
+
+
+def find_task_by_text(chat_id: int, query: str) -> dict | None:
+    """Умный нечеткий поиск активной задачи по фрагменту текста или ключевым словам."""
+    return _match_task_in_list(list_pending_tasks(chat_id), query)
+
+
+def find_recurring_task_by_text(chat_id: int, query: str) -> dict | None:
+    """Умный нечеткий поиск регулярной/еженедельной задачи по названию."""
+    return _match_task_in_list(list_recurring_tasks(chat_id), query)

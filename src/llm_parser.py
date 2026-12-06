@@ -6,8 +6,15 @@
 """
 import os
 import json
+import re
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
+
+ALL_WEEKDAY_CODES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+MEETING_KEYWORDS = (
+    "созвон", "встреч", "планерк", "стендап", "митинг", "синк", "звонок",
+    "трениров", "урок", "занят", "вебинар", "лекц", "консультац", "коллег",
+)
 
 from groq import Groq
 
@@ -83,14 +90,21 @@ SYSTEM_PROMPT = """Ты анализируешь входящее сообщен
 
 Ответь ТОЛЬКО валидным JSON, без какого-либо дополнительного текста, без markdown-разметки (без ```json), строго в следующем формате:
 {{"intent": "add_task" | "show_today" | "show_list" | "show_bydate" | "show_shopping" | "show_calendar" |
-  "mark_done" | "mark_in_progress" | "snooze" | "show_recurring" | "stop_recurring" | "show_insights" |
-  "search_task" | "search_history",
+  "mark_done" | "mark_in_progress" | "snooze" | "show_recurring" | "stop_recurring" |
+  "reschedule_recurring" | "show_insights" | "search_task" | "search_history",
   "task": "краткое описание задачи или заметки",
   "due_time": "YYYY-MM-DD HH:MM" или null,
   "end_time": "YYYY-MM-DD HH:MM" или null,
   "target_date": "YYYY-MM-DD" или null,
   "category": "work" | "personal" | "shopping" | "ideas" | "general",
-  "recurring": true или false, "recurring_time": "HH:MM" или null, "exclude_days": [],
+  "recurring": true или false, "recurring_time": "HH:MM" или null,
+  "recurring_days": ["mon", "wed"] или null, "exclude_days": [],
+  "remind_before_minutes": integer или null,
+  "reschedule_scope": "once" | "permanent" | "ask" | null,
+  "orig_date": "YYYY-MM-DD" или null,
+  "new_date": "YYYY-MM-DD" или null,
+  "new_time": "HH:MM" или null,
+  "new_days": ["mon", "wed"] или null,
   "priority": "high" или "normal", "task_number": integer или null,
   "snooze_minutes": integer или null, "search_query": "поисковый запрос" или null}}
 
@@ -109,9 +123,17 @@ SYSTEM_PROMPT = """Ты анализируешь входящее сообщен
   * Если номер не назван, извлеки название/суть задачи в task.
 - "snooze": просьба отложить/перенести последнее напоминание (например: "отложи на 10 минут", "напомни через полчаса", "не сейчас, напомни позже", "отложи").
   Извлеки задержку в минутах в snooze_minutes (часы переведи в минуты). Если интервал не указан, поставь 10.
-- "show_recurring": запрос списка регулярных ежедневных напоминаний/привычек (например: "покажи регулярные напоминания", "мои привычки", "ежедневные дела").
-- "stop_recurring": отмена регулярного напоминания по номеру (например: "отмени регулярное 2", "останови привычку 1", "удали ежедневное напоминание 3").
-  Извлеки номер в task_number.
+- "show_recurring": запрос списка регулярных/еженедельных напоминаний, событий и привычек (например: "покажи регулярные напоминания", "мои привычки", "еженедельные созвоны", "покажи расписание регулярных дел").
+- "stop_recurring": отмена/удаление регулярного напоминания по номеру или названию (например: "отмени регулярное 2", "останови привычку 1", "удали еженедельный созвон").
+  Извлеки номер в task_number (если назван) и название в task (если номер не назван).
+- "reschedule_recurring": просьба ПЕРЕНЕСТИ или ИЗМЕНИТЬ ВРЕМЯ / ДНИ существующей задачи или регулярного события (например:
+  * "перенеси созвон с командой на 15:00 навсегда" -> reschedule_scope="permanent", new_time="15:00", task="созвон с командой"
+  * "измени время еженедельного созвона на вторник и четверг в 16:00" -> reschedule_scope="permanent", new_time="16:00", new_days=["tue", "thu"]
+  * "перенеси сегодняшний созвон с командой на 16:30" -> reschedule_scope="once", orig_date=сегодня, new_date=сегодня, new_time="16:30", task="созвон с командой"
+  * "перенеси созвон в среду на 11:00" -> reschedule_scope="once", orig_date=ближайшая среда, new_date=ближайшая среда, new_time="11:00"
+  * "перенеси ближайший созвон на завтра в 15:00" -> reschedule_scope="once", orig_date=null, new_date=завтра, new_time="15:00"
+  * "перенеси созвон с командой на 15:30" (не уточнено, разово или навсегда) -> reschedule_scope="ask", new_time="15:30", task="созвон с командой").
+  В поле task извлеки название события. Если указаны новые дни недели — заполни new_days кодами (mon..sun). Если это разовый перенос на другую дату — заполни new_date (YYYY-MM-DD).
 - "show_insights": запрос сводки или статистики продуктивности (например: "как у меня дела на этой неделе", "покажи статистику", "отчет за неделю", "инсайты").
 - "search_task": поиск конкретной ТЕКУЩЕЙ активной задачи или заметки (например: "найди задачу про магазин", "что у меня записано про отчет", "где заметка о паспорте").
   Извлеки поисковую фразу в search_query.
@@ -149,11 +171,20 @@ SYSTEM_PROMPT = """Ты анализируешь входящее сообщен
 - Слово «заметка» не отменяет время! Если в заметке есть указание «в течение дня», «сегодня», «завтра» или точное время — извлеки due_time.
 - ТОЛЬКО если дата и время ВООБЩЕ не указаны (чистая бессрочная мысль, например: "купить хлеб", "идея: записать подкаст"), установи due_time в null и end_time в null.
 
-Правила для РЕГУЛЯРНЫХ задач (intent = add_task, recurring = true):
-- Применяется, если указано повторять регулярно / каждый день (например: "напоминай каждый день в 09:00 пить воду", "ежедневно бег в 07:30").
+Правила для РЕГУЛЯРНЫХ и ЕЖЕНЕДЕЛЬНЫХ задач/событий (intent = add_task, recurring = true):
+- Применяется в двух случаях:
+  1) Ежедневные привычки ("каждый день в 09:00 пить воду", "ежедневно бег в 07:30", "по будням в 09:00 зарядка").
+  2) Еженедельные повторяющиеся события/задачи по дням недели ("в понедельник и среду созвоны с командой в 14:00", "по понедельникам и средам в 14:00 созвон", "каждый вторник в 18:00 тренировка", "каждую пятницу в 17:00 отчет", "еженедельно в пн и чт стендап в 10:00").
+  ВАЖНО:
+  * Если названо несколько дней недели ("в понедельник и среду"), множественное число ("созвоны", "по понедельникам") или слова повторения ("каждый", "еженедельно", "каждую неделю", "регулярно") — это recurring = true!
+  * Если назван только ОДИН ближайший день без повторения ("в понедельник созвон в 14:00", "в эту пятницу к врачу в 12:00") — это РАЗОВАЯ задача (recurring = false, due_time = ближайшая дата).
 - Установи due_time в null, а recurring_time — время в 24-часовом формате "HH:MM".
-- exclude_days: список 3-буквенных кодов дней недели на английском (mon, tue, wed, thu, fri, sat, sun), которые нужно ПРОПУСТИТЬ. Если исключений нет — [].
-  Примеры: "кроме воскресенья" -> ["sun"], "по будням" (пропустить выходные) -> ["sat", "sun"], "кроме субботы и воскресенья" -> ["sat", "sun"].
+- recurring_days: список 3-буквенных кодов АКТИВНЫХ дней недели (mon, tue, wed, thu, fri, sat, sun), если событие привязано к конкретным дням (например: "в понедельник и среду" -> ["mon", "wed"], "по будням" -> ["mon", "tue", "wed", "thu", "fri"], "каждую пятницу" -> ["fri"]). Если каждый день (с исключениями или без) — поставь null.
+- exclude_days: список 3-буквенных кодов дней недели, которые нужно ПРОПУСТИТЬ (используется когда сказано "кроме ...", например "кроме воскресенья" -> ["sun"]). Если указан recurring_days, можно оставить [].
+- remind_before_minutes: за сколько минут отправить предварительное напоминание:
+  * Если пользователь явно указал ("напомни за 15 минут", "за полчаса") — поставь это число минут (15, 30...).
+  * Для еженедельных событий, созвонов, встреч, планерок, тренировок, занятий (когда указан recurring_days и не сказано "без преднапоминания") — ставь 15 по умолчанию!
+  * Для простых ежедневных привычек ("пить воду", "таблетки") без явной просьбы — ставь 0.
 
 Правила для приоритета (только для add_task):
 - priority = "high", если в сообщении есть слова: "срочно", "важно", "urgent", "asap", "критично", "высокий приоритет". В остальных случаях "normal".
@@ -171,7 +202,14 @@ def parse_task(message: str) -> dict:
         "category": "general",
         "recurring": False,
         "recurring_time": None,
+        "recurring_days": None,
         "exclude_days": [],
+        "remind_before_minutes": None,
+        "reschedule_scope": None,
+        "orig_date": None,
+        "new_date": None,
+        "new_time": None,
+        "new_days": None,
         "priority": "normal",
         "task_number": None,
         "snooze_minutes": None,
@@ -207,11 +245,41 @@ def parse_task(message: str) -> dict:
             parsed.setdefault("category", "general")
             parsed.setdefault("recurring", False)
             parsed.setdefault("recurring_time", None)
+            parsed.setdefault("recurring_days", None)
             parsed.setdefault("exclude_days", [])
+            parsed.setdefault("remind_before_minutes", None)
+            parsed.setdefault("reschedule_scope", None)
+            parsed.setdefault("orig_date", None)
+            parsed.setdefault("new_date", None)
+            parsed.setdefault("new_time", None)
+            parsed.setdefault("new_days", None)
             parsed.setdefault("priority", "normal")
             parsed.setdefault("task_number", None)
             parsed.setdefault("snooze_minutes", None)
             parsed.setdefault("search_query", None)
+
+            # Нормализация регулярных и еженедельных событий
+            if parsed.get("intent") == "add_task" and parsed.get("recurring"):
+                if not parsed.get("recurring_time") and parsed.get("due_time") and " " in str(parsed["due_time"]):
+                    parsed["recurring_time"] = str(parsed["due_time"]).split(" ")[1][:5]
+                parsed["due_time"] = None
+
+                rec_days = parsed.get("recurring_days")
+                if isinstance(rec_days, list) and rec_days:
+                    valid_active = {d for d in rec_days if d in ALL_WEEKDAY_CODES}
+                    if valid_active:
+                        parsed["exclude_days"] = [d for d in ALL_WEEKDAY_CODES if d not in valid_active]
+                elif isinstance(parsed.get("exclude_days"), list):
+                    parsed["exclude_days"] = [d for d in parsed["exclude_days"] if d in ALL_WEEKDAY_CODES]
+
+                if parsed.get("remind_before_minutes") is None:
+                    msg_lower = message.lower()
+                    if "без преднапоминан" in msg_lower or "не напоминай заранее" in msg_lower:
+                        parsed["remind_before_minutes"] = 0
+                    elif parsed.get("exclude_days") or any(k in msg_lower for k in MEETING_KEYWORDS):
+                        parsed["remind_before_minutes"] = 15
+                    else:
+                        parsed["remind_before_minutes"] = 0
 
             # Программная страховка для задач "в течение дня" / "сегодня"
             if parsed.get("intent") == "add_task" and not parsed.get("recurring") and not parsed.get("due_time"):
@@ -432,3 +500,53 @@ def structure_smart_note(text: str) -> dict:
         return fallback
 
     return fallback
+
+
+def parse_schedule_edit(message: str) -> dict:
+    """Разбирает ответ пользователя при ручном вводе нового времени/расписания для события."""
+    clean = message.strip()
+    m_time = re.fullmatch(r"(\d{1,2})[:.](\d{2})", clean)
+    if m_time:
+        hh, mm = int(m_time.group(1)), int(m_time.group(2))
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            return {"new_date": None, "new_time": f"{hh:02d}:{mm:02d}", "new_days": None}
+
+    now = datetime.now(BOT_TZ).strftime("%Y-%m-%d %H:%M, %A")
+    prompt = (
+        f"Текущие дата и время: {now}\n"
+        f"Пользователь вводит новое время или расписание для переноса события.\n"
+        f"Верни ТОЛЬКО JSON: {{\"new_date\": \"YYYY-MM-DD\" или null, \"new_time\": \"HH:MM\" или null, "
+        f"\"new_days\": [\"mon\",\"tue\",\"wed\",\"thu\",\"fri\",\"sat\",\"sun\"] или null}}.\n"
+        f"Если указано только время (например 'в 15:30'), new_date=null, new_days=null.\n"
+        f"Если указана дата ('завтра в 11:00', 'в четверг 14:30'), вычисли new_date и new_time.\n"
+        f"Если указаны повторяющиеся дни недели ('вторник и четверг 16:00', 'по будням 10:00'), заполни new_days."
+    )
+    try:
+        model = _get_chat_model()
+        response = _get_groq_client().chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": clean},
+            ],
+            temperature=0,
+        )
+        raw = response.choices[0].message.content.strip()
+        if raw.startswith("```"):
+            lines = [l for l in raw.splitlines() if not l.strip().startswith("```")]
+            raw = "\n".join(lines).strip()
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            days = parsed.get("new_days")
+            if isinstance(days, list):
+                days = [d for d in days if d in ALL_WEEKDAY_CODES] or None
+            else:
+                days = None
+            return {
+                "new_date": parsed.get("new_date"),
+                "new_time": parsed.get("new_time"),
+                "new_days": days,
+            }
+    except Exception as e:
+        print(f"[Groq] Ошибка в parse_schedule_edit ({type(e).__name__}): {e}")
+    return {"new_date": None, "new_time": None, "new_days": None}
